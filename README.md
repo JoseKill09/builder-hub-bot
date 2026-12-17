@@ -105,7 +105,7 @@ docker run --rm -e TGCLOUD_TOKEN=app…:… -v "$PWD/my.zip:/in/p.zip:ro" -v "$P
 | `prompts/build-for-builder-hub.md` | The prompt to give any AI chat |
 | `prompts/upgrade-short.*.md` | The prompt (button «⬆️ Prompt to upgrade my project») to give an AI with your project's ZIP, to find which new Serverless features it can use |
 
-Builder Hub pins `@tgcloud/cli@0.3.0`. New CLI versions are tested before the pin is changed.
+Builder Hub pins `@tgcloud/cli@0.3.0` (published 2026-12-08; the previous pin, 0.2.0, dates from 2026-10-06). New CLI versions are tested before the pin is changed.
 
 ---
 
