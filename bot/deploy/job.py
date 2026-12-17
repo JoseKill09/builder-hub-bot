@@ -29,7 +29,7 @@ MENU_TEXT = {"es": "Abrir", "en": "Open"}
 MENU_JS = """import { api } from 'sdk';
 export default async function (input) {
   const cur = await api.getChatMenuButton({});
-  if (cur && cur.type === 'web_app') return 'kept';
+  if (!input.force && cur && cur.type === 'web_app') return 'kept';
   await api.setChatMenuButton({ menu_button: { type: 'web_app', text: String(input.text || 'Open').slice(0, 16), web_app: { url: String(input.url) } } });
   return 'set';
 }
@@ -44,6 +44,9 @@ class Plan:
     unmanaged_static: bool = False
     skipped: list[str] = field(default_factory=list)
     stripped_root: str | None = None
+    partial: bool = False          # ZIP parcial: lo que no trae se mantiene tal como está en el bot
+    kept: int = 0                  # módulos que se mantienen de lo publicado
+    kept_files: list[str] = field(default_factory=list)
 
     @property
     def nothing_to_do(self) -> bool:
@@ -76,6 +79,9 @@ class Job:
         self.lang = "en"
         self.revision: int | None = None
         self.deployed_modules = 0
+        self._skipped: list[str] = []
+        self._stripped: str | None = None
+        self._check_syntax = True
         self.plan: Plan | None = None
         self.state = "new"
 
@@ -101,7 +107,8 @@ class Job:
         self.state = "await_zip"
 
     # ── 2) cargar el ZIP, validarlo y preparar el plan
-    async def load_zip(self, zip_path: str | Path, *, max_total_mb: int = 50, check_syntax: bool = True) -> Plan:
+    async def load_zip(self, zip_path: str | Path, *, max_total_mb: int = 50, check_syntax: bool = True,
+                       partial: bool | None = None) -> Plan:
         # Se vacía lo de un ZIP anterior (sin tocar .tgcloud/).
         for child in self.project.iterdir():
             if child.name != ".tgcloud":
@@ -110,7 +117,41 @@ class Job:
             ex = extract(zip_path, self.project, max_total=max_total_mb * 1048576)
         except ZipError as exc:
             raise DeployError(exc.code, json.dumps(exc.info, ensure_ascii=False)) from exc
-        report = validate(self.project, self.handlers, check_syntax=check_syntax)
+        self._skipped, self._stripped, self._check_syntax = ex.skipped, ex.stripped_root, check_syntax
+        if partial is None:
+            partial = self._manifest_partial()
+        return await self._plan(partial)
+
+    async def make_partial(self) -> Plan:
+        """Trata el ZIP ya cargado como parcial: se mantienen los módulos publicados que no trae."""
+        return await self._plan(True)
+
+    def _manifest_partial(self) -> bool:
+        try:
+            data = json.loads((self.project / "builderhub.json").read_text("utf-8"))
+            return isinstance(data, dict) and data.get("partial") is True
+        except (OSError, ValueError):
+            return False
+
+    def _merge_remote(self) -> list[str]:
+        """Copia a tgcloud/ los módulos publicados que el ZIP no trae. Devuelve cuáles."""
+        remote, kept = self.project / ".tgcloud" / "remote", []
+        if not remote.is_dir():
+            return kept
+        for f in sorted(remote.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(remote)
+            dst = self.project / "tgcloud" / rel
+            if not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, dst)
+                kept.append("tgcloud/" + rel.as_posix())
+        return kept
+
+    async def _plan(self, partial: bool) -> Plan:
+        kept = self._merge_remote() if partial else []
+        report = validate(self.project, self.handlers, check_syntax=self._check_syntax)
         st = C.Status()
         sp = C.SchemaPlan(none=True)
         unmanaged = False
@@ -123,7 +164,7 @@ class Job:
             if (self.project / "tgcloud" / "schema.js").exists():
                 rp = await self.cli.schema_plan(str(self.project), self._token)
                 sp = C.parse_schema_plan(rp.out) if rp.ok else C.SchemaPlan(manual=[rp.out[-300:]])
-        self.plan = Plan(report, st, sp, unmanaged, ex.skipped, ex.stripped_root)
+        self.plan = Plan(report, st, sp, unmanaged, self._skipped, self._stripped, partial, len(kept), kept)
         self.state = "planned" if not report.errors else "await_zip"
         return self.plan
 
@@ -157,7 +198,7 @@ class Job:
         self.state = "done" if out.ok else "planned"
         return out
 
-    async def _activate_menu(self, url: str) -> str:
+    async def _activate_menu(self, url: str, force: bool = False) -> str:
         """Deja el botón de menú del bot apuntando a su Mini App (si el bot no tiene ya uno propio).
 
         El fragmento corre en los servidores de Telegram con `tgcloud run`; se escribe, se ejecuta y se borra:
@@ -168,7 +209,7 @@ class Job:
         try:
             ep.mkdir(parents=True, exist_ok=True)
             f.write_text(MENU_JS, encoding="utf-8")
-            r = await self.cli.run_endpoint(str(self.project), self._token, "bhmenu", json.dumps({"url": url, "text": MENU_TEXT.get(self.lang, "Open")}))
+            r = await self.cli.run_endpoint(str(self.project), self._token, "bhmenu", json.dumps({"url": url, "text": MENU_TEXT.get(self.lang, "Open"), "force": force}))
         except Exception:  # noqa: BLE001
             return "failed"
         finally:
@@ -176,6 +217,10 @@ class Job:
         if not r.ok:
             return "failed"
         return "kept" if "kept" in r.out else "set" if "set" in r.out else "failed"
+
+    async def set_menu(self, force: bool = True) -> str:
+        """Pone el botón de menú de la Mini App del bot (a petición del usuario). 'set' | 'kept' | 'failed'."""
+        return await self._activate_menu(f"https://{self.app}.tgcloud.ai/", force=force)
 
     def secret(self) -> str:
         """Solo para guardarlo cifrado cuando el usuario elige «Recordar acceso»."""

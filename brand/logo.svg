@@ -2,11 +2,12 @@
   <!-- Builder Hub: un paquete (el ZIP) abierto del que sale una flecha hacia arriba (se publica). Seguro para el recorte circular. -->
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#FF8A3D"/>
-      <stop offset="1" stop-color="#F0436A"/>
+      <stop offset="0" stop-color="#705CF6"/>
+      <stop offset="0.55" stop-color="#5084FC"/>
+      <stop offset="1" stop-color="#42B6FF"/>
     </linearGradient>
-    <radialGradient id="glow" cx="0.28" cy="0.18" r="0.9">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.25"/>
+    <radialGradient id="glow" cx="0.14" cy="0.10" r="0.6">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.45"/>
       <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
     </radialGradient>
   </defs>
@@ -16,7 +17,7 @@
   <g stroke-linejoin="round">
     <path d="M150 262 L256 322 L256 412 L150 352 Z" fill="#fff"/>
     <path d="M362 262 L256 322 L256 412 L362 352 Z" fill="#fff" fill-opacity="0.78"/>
-    <path d="M150 262 L256 202 L362 262 L256 322 Z" fill="#7A1F3D" fill-opacity="0.35"/>
+    <path d="M150 262 L256 202 L362 262 L256 322 Z" fill="#1C1870" fill-opacity="0.35"/>
     <!-- solapas abiertas -->
     <path d="M150 262 L106 222 L212 162 L256 202 Z" fill="#fff" fill-opacity="0.55"/>
     <path d="M362 262 L406 222 L300 162 L256 202 Z" fill="#fff" fill-opacity="0.4"/>

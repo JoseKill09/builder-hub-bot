@@ -4,7 +4,7 @@ Copy everything below the line into any AI chat (Claude, ChatGPT, Gemini…), th
 
 ---
 
-You are going to build a **Telegram bot that runs on Telegram Serverless** (the `tgcloud` platform) and deliver it as a **ZIP file in the Builder Hub format**. I will publish that ZIP myself with the Builder Hub bot (@BuilderHubBot), so you do **not** need, and must **not** ask for, any token or password.
+You are going to build a **Telegram bot that runs on Telegram Serverless** (the `tgcloud` platform) and deliver it as a **ZIP file in the Builder Hub format**. I will publish that ZIP myself with the Builder Hub bot (@BuildHubApp), so you do **not** need, and must **not** ask for, any token or password.
 
 ## 1. Read these sources first (if you can browse)
 
@@ -34,12 +34,12 @@ Do not ask technical questions I would not understand: choose sensible defaults 
   - `tgcloud/endpoints/<name>.js` — functions the Mini App calls, flat, identifier names,
   - `tgcloud/lib/**.js` — shared code.
 - **JavaScript ES modules only.** No TypeScript, no `require`, no npm packages, no Node built-ins (`fs`, `path`, `crypto`, `process`, `Buffer`). The runtime is a V8 isolate.
-- Import **only** `sdk`, `sdk/db`, `sdk/api`, `sdk/fetch`, and your own files by **relative path ending in `.js`** (`import { x } from '../lib/x.js'`).
+- Import **only** `sdk`, `sdk/db`, `sdk/api`, `sdk/fetch`, `sdk/tasks`, and your own files by **relative path ending in `.js`** (`import { x } from '../lib/x.js'`).
 - Handlers: `export default async function (payload, ctx)`. The payload is the update's object (for `handlers/message.js` it is the Message). Endpoints: `export default async function (input, ctx)`, user in `ctx.initData.user` (already verified); refuse with `throw new EndpointError(text, { code })` from `sdk`.
 - Bot API: `import { api } from 'sdk'` and `await api.sendMessage({ chat_id, text })` — snake_case parameters, the result comes unwrapped, failures throw `BotApiError` (`.code`, `.description`).
 - Database: `import { db } from 'sdk'`, schema DSL from `sdk/db` (`table`, `integer`, `text`, `boolean`, `json`, `index`, `sql`, `eq`, `and`…), Drizzle-like. **Every query is awaited.** **No foreign keys** (never `.references()`). `.returning().run()` returns an array. Sort by an expression with ``sql`… DESC` `` (not `desc(sql…)`).
 - HTTP to other services: `import { fetch } from 'sdk'`.
-- There are **no scheduled jobs / cron** and no long-running processes: do work when an update or endpoint call arrives.
+- There are no timers and no long-running processes (`setTimeout` does not exist). For "later" use a **background task**: a file `tgcloud/tasks/<name>.js` (`export default async function (input, ctx)`, no user in `ctx`: pass ids in `input`) queued with `import { tasks } from 'sdk'; await tasks.enqueue('<name>', input, { delay: seconds })` (or `{ at: unixSeconds }`; max 24 h ahead). A task runs at most once with no automatic retries: re-enqueue yourself with a counter if needed. For recurring work add `"schedules": { "name": { "task": "<name>", "cron": "0 6 * * *" } }` to `tgcloud.jsonc` (5 fields, always UTC, runs may start up to a minute late, keep them short). Simple key-value storage is also available: `cache` and `kv` from `sdk`. Measured limits: max **10 `enqueue` calls per run**, `input` a JSON **object** up to 32,768 bytes, `delay`/`at` an integer up to 86,400 s; a task must be deployed before it can be enqueued; **5 tasks run at once**, each gets about **30 s wall time and 3 s CPU**, and a task that throws or runs out of time is **never retried** and leaves no trace: keep a progress marker in `kv`/the database and make tasks safe to re-run. Do at most ~20 sequential `api.*` calls per task (longer Bot API loops can die silently): split big broadcasts into batches that re-enqueue themselves.
 - Keep secrets for third-party services out of the code: let the admin set them from the bot and store them in the database.
 - **Mini App:** plain HTML/CSS/JS that needs no build (or give me the already built output). Put it in `webapp/`, include `https://telegram.org/js/telegram-web-app.js`, call endpoints with `Telegram.WebApp.Serverless.call('name', input, (err, result) => …)`, and add a `tgcloud.jsonc` at the root: `{ "static": { "source": "webapp" } }`. Never put files under `webapp/api/`.
 - No `node_modules/`, no `.tgcloud/`, no `package.json` needed.
@@ -63,7 +63,7 @@ Read https://raw.githubusercontent.com/JoseKill09/builder-hub-bot/main/docs/RICH
 1. Show me the **file tree** and a short explanation of what each part does.
 2. Give me the project as a **downloadable ZIP** (if you can create files). If you cannot, give every file in its own code block with its full path as the title, and tell me how to make the ZIP on my phone (Android: Files app → select the folder → Compress; iPhone: Files → long press the folder → Compress).
 3. Tell me the next steps:
-   - open @BuilderHubBot → 🚀 Publish → send the **Serverless access token** (@BotFather → my bot → Serverless → CLI Access) → send the ZIP → review → Publish;
+   - open @BuildHubApp → 🚀 Publish → send the **Serverless access token** (@BotFather → my bot → Serverless → CLI Access) → send the ZIP → review → Publish;
    - then regenerate the access token in @BotFather;
    - if there is a Mini App: Builder Hub turns the menu button on by itself after publishing (nothing to do in @BotFather).
 
@@ -81,4 +81,7 @@ Read https://raw.githubusercontent.com/JoseKill09/builder-hub-bot/main/docs/RICH
 
 ## 6. When Builder Hub reports errors
 
-Builder Hub replies with a report like `Builder Hub could not deploy the project. Fix these problems…`. When I paste it to you, fix **exactly** those problems, keep everything else the same, and give me the complete new ZIP again.
+Builder Hub replies with a report like `Builder Hub could not deploy the project. Fix these problems…`, each error with the file, the line and a few lines of code around it. When I paste it to you:
+- Fix **exactly** those problems and keep everything else the same.
+- Give me a **partial ZIP**: only the changed files (same paths) plus `builderhub.json` with `"partial": true` and the version raised, and a new block on top of `CHANGELOG.md`. Builder Hub merges them with what is already published.
+- If a fix needs changes in many files, or I ask for it, give me the complete ZIP instead (without `"partial"`).

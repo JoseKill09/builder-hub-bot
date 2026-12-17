@@ -9,7 +9,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 NPM_CONFIG_UPDATE_NOTIFIER=fals
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
- && npm install -g --ignore-scripts @tgcloud/cli@0.2.0 \
+ && npm install -g --ignore-scripts @tgcloud/cli@0.3.0 \
  && npm cache clean --force \
  && tgcloud --version
 

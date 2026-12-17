@@ -9,7 +9,7 @@
 | `banner-es-640x360.png`, `banner-en-640x360.png` | "Description picture" (shown in an empty chat). Only @BotFather can set it: /mybots → bot → Edit Bot → Edit Description Picture. |
 | `banner-*.html`, `profile.html`, `circulo.html`, `render.py` | Sources; `render.py` regenerates the images with Playwright. |
 
-Colours: `#FF8A3D` → `#F0436A` (gradient), text `#1B1416`, background `#FBF6F2`. Fonts: Fraunces (title), Inter (text).
+Colours: `#705CF6` → `#5084FC` → `#42B6FF` (Teleprojects gradient, with a light glow top-left), text `#16152B`, background `#F6F5FF`. Fonts: Fraunces (title), Inter (text).
 
 ## Texts (set automatically by the bot at start-up, in Spanish and English)
 

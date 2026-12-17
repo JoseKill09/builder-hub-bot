@@ -89,3 +89,21 @@ async def delete_copies(bot, copies: list[tuple[int, int]]) -> int:
         except Exception as e:  # noqa: BLE001
             log.info("no pude borrar la copia %s/%s: %s", chat, msg, e)
     return n
+
+
+async def store_upload(bot, vid: int, path: Path, caption: str, user_chat: int) -> str:
+    """Sube un ZIP nuevo (el proyecto combinado de un ZIP parcial) y lo apunta como copia de esa versión.
+
+    Con canal de copias va al canal; si no, al chat del usuario (un mensaje más con su ZIP, que nunca se borra)."""
+    ch = channel()
+    targets = ([(ch, "channel")] if ch else []) + [(user_chat, "chat")]
+    for chat, kind in targets:
+        try:
+            with open(path, "rb") as fh:
+                m = await bot.send_document(chat, document=fh, filename=path.name, caption=caption[:1000], parse_mode="HTML",
+                                            disable_notification=True)
+            db.version_store(vid, kind, m.document.file_id, chat if kind == "channel" else None, m.message_id if kind == "channel" else None)
+            return kind
+        except Exception as e:  # noqa: BLE001
+            log.warning("subida de la copia a %s falló: %s", chat, e)
+    return "chat"

@@ -21,7 +21,7 @@ from pathlib import Path
 from telegram import Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-from . import __version__, backup, brand, config, contact, db, vault
+from . import __version__, backup, brand, config, contact, db, exporter, health, vault
 from . import versions as V
 from .deploy import cli as C
 from .deploy.job import DeployError, Job
@@ -53,6 +53,8 @@ CLI = C.Cli(config.TGCLOUD_BIN)
 JOBQ = FairQueue(lambda: max(1, min(4, int(db.setting("parallel") or config.MAX_PARALLEL))))
 SESSIONS: dict[int, dict] = {}     # uid → {kind, step, msg, lang, timer, job, zip, restore, ctx, did, busy}
 ADMIN_WAIT: dict[int, str] = {}
+POST: dict[int, dict] = {}         # uid → {pid, token, exp}: token en memoria 15 min tras publicar una Mini App (para el botón de menú)
+POST_TTL = 900
 CONTACT_CMDS = {"ct", "ctk", "fm", "fu", "fur", "fb", "fv", "fr", "fn", "fq", "fqs", "fc", "fcn", "fo", "fs", "frx",
                 "fbn", "fub", "fql", "fqa", "fqd", "fbl"}
 
@@ -143,7 +145,9 @@ def home(lang: str, uid: int) -> Screen:
          .ul([f"{i}. {x}" for i, x in enumerate(t(lang, "home_steps"), 1)]).p(t(lang, "home_update")))
     s.row(B(t(lang, "btn_deploy"), "dep", style="primary"))
     s.row(B(t(lang, "btn_history"), "hist"), B(t(lang, "btn_format"), "fmt"))
+    s.row(B(t(lang, "btn_export_bot"), "xb"))
     s.row(B(t(lang, "btn_contact"), "ct"), B(t(lang, "btn_help"), "help"))
+    s.row(B(t(lang, "btn_access"), "acc"))
     s.row(B(t(lang, "btn_lang"), "lang"), B(t(lang, "btn_admin"), "adm") if is_admin(uid) else None)
     return s.foot(f"Builder Hub {__version__}")
 
@@ -152,8 +156,25 @@ def format_screen(lang: str) -> Screen:
     return (Screen().h("📦", t(lang, "format_title")).p(t(lang, "format")).pre(t(lang, "format_tree"))
             .ul(list(t(lang, "format_rules")) + [t(lang, "format_meta")]).p(t(lang, "format_ai"))
             .row(B(t(lang, "btn_prompt"), "prompt"))
+            .row(B(t(lang, "btn_upgrade"), "upgprompt"))
             .row(B("📄 FORMAT.md", url=config.REPO_URL + "/blob/main/docs/FORMAT.md"), B("📚 Handbook", url=config.HANDBOOK_URL))
             .row(B(t(lang, "btn_back"), "m")))
+
+
+def access_screen(lang: str) -> Screen:
+    return (Screen().h("🔑", t(lang, "access_title")).ul(t(lang, "access"))
+            .row(B("@BotFather", url="https://t.me/BotFather"), B(t(lang, "btn_back"), "m")))
+
+
+async def send_access_shots(bot, uid: int, lang: str) -> None:
+    """Las dos capturas de BotFather (pedir acceso y lista de espera), en un álbum."""
+    from telegram import InputMediaPhoto
+    d = Path(__file__).resolve().parent.parent / "brand"
+    try:
+        media = [InputMediaPhoto((d / f"access-{i}.jpg").read_bytes(), caption=t(lang, "access_shots") if i == 1 else None) for i in (1, 2)]
+        await bot.send_media_group(uid, media)
+    except Exception as e:  # noqa: BLE001
+        log.warning("capturas de acceso: %s", e)
 
 
 def help_screen(lang: str) -> Screen:
@@ -251,8 +272,74 @@ def project_screen(lang: str, uid: int, pid: int) -> Screen:
         s.row(*[B(("▶️ " if cur and v["id"] == cur["id"] else "") + vlabel(v["label"]), f"vv:{v['id']}") for v in others[i:i + 3]])
     s.row(B(t(lang, "btn_upd_this"), f"pu:{pid}", style="primary"), B(t(lang, "btn_dl_cur"), f"pd:{cur['id']}") if cur else None)
     s.row(B(t(lang, "btn_proj_hist"), f"ph:{pid}"), B(t(lang, "btn_forget"), f"pfa:{pid}") if acc == "saved" else None)
+    s.row(B(t(lang, "btn_health"), f"hs:{pid}"), B(t(lang, "btn_export_all"), f"px:{pid}"))
+    s.row(B(t(lang, "btn_export_live"), f"xl:{pid}"))
     s.row(B(t(lang, "btn_delete"), f"pdel:{pid}", style="danger"))
     return s.row(B(t(lang, "btn_back"), "hist"))
+
+
+def fsize(n: int) -> str:
+    return f"{n} B" if n < 1024 else f"{n / 1024:.0f} KB" if n < 1048576 else f"{n / 1048576:.1f} MB"
+
+
+def health_screen(lang: str, name: str, pid: int | None, info: dict) -> Screen:
+    s = Screen().h("🩺", t(lang, "health_title", name=esc(name)))
+    live = info.get("live") or {}
+    head = [f"<code>{esc(info['app'])}</code>" + (f" · @{esc(live['bot'])}" if live.get("bot") else ""),
+            t(lang, "health_modules", n=info["modules"], rev=info["revision"] if info["revision"] is not None else "—")]
+    s.p(" · ".join(head))
+    issues, rows = [], []
+    h = info.get("handlers") or []
+    rows.append(t(lang, "health_code", h=len(h), e=len(info.get("endpoints") or []), l=info.get("lib", 0)))
+    if h:
+        rows.append(t(lang, "health_handlers", list=", ".join(f"<code>{esc(x)}</code>" for x in h)))
+    else:
+        issues.append(t(lang, "health_no_handlers"))
+    w = info.get("webhook")
+    if w is None:
+        issues.append(t(lang, "health_webhook_unknown"))
+    else:
+        rows.append(("✅ " if w["in_sync"] else "⚠️ ") + t(lang, "health_webhook_ok" if w["in_sync"] else "health_webhook_bad"))
+        if not w["in_sync"]:
+            issues.append(t(lang, "health_fix_publish"))
+        if w.get("pending"):
+            (issues if w["pending"] > 20 else rows).append(t(lang, "health_pending", n=w["pending"]))
+        if w.get("error"):
+            issues.append(t(lang, "health_webhook_err", err=esc(w["error"])))
+    web = info.get("web")
+    if web:
+        rows.append(t(lang, "health_web", n=web["files"], size=fsize(web["size"])))
+        menu = live.get("menu")
+        if menu == "web_app":
+            rows.append(t(lang, "health_menu_ok"))
+        elif live.get("menuErr"):
+            pass
+        else:
+            issues.append(t(lang, "health_menu_off"))
+    else:
+        rows.append(t(lang, "health_no_web"))
+    tabs = info.get("tables") or []
+    rows.append(t(lang, "health_tables", n=len(tabs)) + (f": {', '.join(f'<code>{esc(x)}</code>' for x in tabs[:10])}" if tabs else ""))
+    db_ = info.get("db")
+    if db_ is not None:
+        if db_["safe"]:
+            issues.append(t(lang, "health_db_safe", n=len(db_["safe"])))
+        if db_["destructive"]:
+            issues.append(t(lang, "health_db_drop", n=len(db_["destructive"])))
+        if db_["manual"]:
+            issues.append(t(lang, "health_db_manual", n=len(db_["manual"])))
+        if db_["undocumented"]:
+            rows.append(t(lang, "health_db_other", n=len(db_["undocumented"])))
+    if live.get("commands") == 0:
+        rows.append(t(lang, "health_no_commands"))
+    s.ul(rows)
+    if issues:
+        s.quote(t(lang, "health_attention") + "\n" + "\n".join(f"• {x}" for x in issues))
+    else:
+        s.p(t(lang, "health_ok"))
+    s.p(t(lang, "health_readonly"))
+    back = B(t(lang, "btn_back"), f"pv:{pid}") if pid else B(t(lang, "btn_menu"), "m")
+    return s.row(back)
 
 
 def project_history_screen(lang: str, uid: int, pid: int) -> Screen:
@@ -310,7 +397,7 @@ def version_screen(lang: str, uid: int, vid: int) -> Screen:
         s.details(t(lang, "novelties", n=len(bl)), novelty_lines(bl), open_=True)
     if can:
         s.row(B(t(lang, "btn_restore", v=vlabel(v["label"])), f"pr:{v['id']}", style="primary"))
-    return s.row(B(t(lang, "btn_dl"), f"pd:{v['id']}")).row(B(t(lang, "btn_back"), f"pv:{p['id']}"))
+    return s.row(B(t(lang, "btn_dl"), f"pd:{v['id']}"), B(t(lang, "btn_clone"), f"pc:{v['id']}")).row(B(t(lang, "btn_back"), f"pv:{p['id']}"))
 
 
 def admin_screen(lang: str) -> Screen:
@@ -354,7 +441,7 @@ def ask_token_screen(lang: str, s: dict) -> Screen:
     if exp:
         return (Screen().h("📦", exp["name"]).p(t(lang, "upd_this", name=esc(exp["name"]))).row(B(t(lang, "btn_cancel"), "cancel")))
     return (Screen().h("🔑", t(lang, "ask_token_title")).p(t(lang, "ask_token"))
-            .quote(t(lang, "ask_token_safe")).row(B(t(lang, "btn_cancel"), "cancel")))
+            .quote(t(lang, "ask_token_safe")).p(t(lang, "no_serverless_hint")).row(B(t(lang, "btn_cancel"), "cancel")))
 
 
 def build_ctx(uid: int, s: dict, job: Job) -> dict:
@@ -425,6 +512,8 @@ def plan_screen(lang: str, s: dict) -> Screen:
     if ctx["lose"]:
         sc.details(t(lang, "undo", n=len(ctx["lose"])), novelty_lines(ctx["lose"]))
     sc.h("🔎", t(lang, "plan_title"))
+    if p.partial:
+        sc.p(t(lang, "partial_info", kept=p.kept))
     if p.nothing_to_do:
         sc.p(t(lang, "plan_nothing"))
     nw, mod = len(st.new), len(st.modified)
@@ -433,6 +522,9 @@ def plan_screen(lang: str, s: dict) -> Screen:
     if st.deleted:
         sc.quote(t(lang, "plan_deleted", n=len(st.deleted)) + "\n" + "\n".join(f"<code>{esc(x)}</code>" for x in st.deleted[:12])
                  + ("\n…" if len(st.deleted) > 12 else ""))
+        if not p.partial and s["kind"] != "restore":
+            sc.p(t(lang, "partial_hint"))
+            sc.row(B(t(lang, "btn_keep_rest"), "kp"))
     if st.static_lines:
         sc.p(t(lang, "plan_static", n=len(st.static_lines)))
     if p.unmanaged_static:
@@ -465,9 +557,10 @@ def plan_screen(lang: str, s: dict) -> Screen:
 
 def invalid_screen(lang: str, job: Job) -> Screen:
     rep = job.plan.report
+    text = rep.for_ai(job.project)
     return (Screen().h("⚠️", t(lang, "invalid_title", n=len(rep.errors))).p(t(lang, "invalid_intro"))
-            .pre(rep.for_ai()[:3500])
-            .row(B("📋 Copy", copy=rep.for_ai()[:256]))
+            .pre(text[:3500])
+            .row(B("📋 Copy", copy=text[:256]))
             .row(B(t(lang, "btn_newzip"), "newzip"), B(t(lang, "btn_cancel"), "cancel")))
 
 
@@ -533,6 +626,15 @@ async def send_prompt(bot, uid: int, lang: str) -> None:
     await bot.send_message(uid, f"<pre>{esc(text.strip())}</pre>", parse_mode="HTML")
 
 
+async def send_upgrade_prompt(bot, uid: int, lang: str) -> None:
+    """Prompt corto para que la IA revise un proyecto ya hecho y proponga las novedades de Serverless aplicables."""
+    text = (Path(__file__).resolve().parent.parent / "prompts" / f"upgrade-short.{'es' if lang == 'es' else 'en'}.md").read_text(encoding="utf-8")
+    intro = ("Toca el bloque para copiarlo y pégalo en el chat de tu IA con el ZIP de tu proyecto (si es el mismo chat donde lo hicisteis, no hace falta el ZIP). Te dirá qué novedades de Serverless puedes aprovechar, sin tocar nada hasta que tú decidas."
+             if lang == "es" else "Tap the block to copy it and paste it into your AI chat with your project's ZIP (if it is the chat where you built it, no ZIP is needed). It will tell you which new Serverless features you can use, without touching anything until you decide.")
+    await bot.send_message(uid, intro)
+    await bot.send_message(uid, f"<pre>{esc(text.strip())}</pre>", parse_mode="HTML")
+
+
 # ───────────── botones ─────────────
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -557,10 +659,15 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit(bot, uid, msg, home(lang, uid))
         elif data == "prompt":
             await send_prompt(bot, uid, lang)
+        elif data == "upgprompt":
+            await send_upgrade_prompt(bot, uid, lang)
         elif data == "fmt":
             await edit(bot, uid, msg, format_screen(lang))
         elif data == "help":
             await edit(bot, uid, msg, help_screen(lang))
+        elif data == "acc":
+            await edit(bot, uid, msg, access_screen(lang))
+            await send_access_shots(bot, uid, lang)
         elif data == "hist":
             await edit(bot, uid, msg, projects_screen(lang, uid))
         elif data == "hlog":
@@ -571,6 +678,52 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit(bot, uid, msg, version_screen(lang, uid, int(arg)))
         elif cmd == "pd":
             toast = await download_version(bot, uid, lang, int(arg))
+        elif cmd in ("px", "pxd"):
+            p = db.project_get(int(arg))
+            if not p or p["user_id"] != uid:
+                toast = t(lang, "not_yours")
+            else:
+                await q.answer(t(lang, "export_working"))
+                q = None
+                ok = await send_versions_export(bot, uid, lang, p)
+                if cmd == "pxd" and ok:
+                    await send(bot, uid, Screen().h("🗑", t(lang, "del_title", name=esc(p["name"] or p["app"]))).p(t(lang, "export_then_delete"))
+                               .row(B(t(lang, "btn_delete_yes"), f"pdel2:{p['id']}", style="danger")).row(B(t(lang, "btn_back"), f"pv:{p['id']}")))
+        elif cmd == "hs":
+            p = db.project_get(int(arg))
+            if not p or p["user_id"] != uid:
+                toast = t(lang, "not_yours")
+            else:
+                toast = await token_action(context.application, uid, lang, msg, p, "health")
+        elif cmd == "kp":
+            ss = SESSIONS.get(uid)
+            if ss and ss.get("job") and ss.get("job").state == "planned" and not ss.get("busy") and ss.get("ctx"):
+                await q.answer(t(lang, "checking_zip"))
+                q = None
+                ss["msg"] = msg
+                await keep_rest(bot, uid, lang, ss)
+        elif cmd == "pc":
+            toast = await start_clone(context.application, uid, lang, msg, int(arg))
+        elif cmd == "xl":
+            p = db.project_get(int(arg))
+            if not p or p["user_id"] != uid:
+                toast = t(lang, "not_yours")
+            else:
+                toast = await token_action(context.application, uid, lang, msg, p, "export")
+        elif data == "xb":
+            if uid in SESSIONS:
+                toast = t(lang, "busy")
+            else:
+                ss = new_session(context.application, uid, lang, msg)
+                ss["kind"] = "exportnew"
+                await edit(bot, uid, msg, Screen().h("📤", t(lang, "btn_export_bot")).p(t(lang, "export_bot_ask"))
+                           .quote(t(lang, "ask_token_safe")).row(B(t(lang, "btn_cancel"), "cancel")))
+        elif cmd == "mn":
+            p = db.project_get(int(arg))
+            if not p or p["user_id"] != uid:
+                toast = t(lang, "not_yours")
+            else:
+                toast = await menu_button(context.application, uid, lang, msg, p)
         elif cmd == "ph":
             await edit(bot, uid, msg, project_history_screen(lang, uid, int(arg)))
         elif cmd in ("pu", "pfa", "pdel", "pdel2"):
@@ -594,6 +747,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif cmd == "pdel":
                 n = len(db.versions_of(p["id"]))
                 await edit(bot, uid, msg, Screen().h("🗑", t(lang, "del_title", name=esc(p["name"] or p["app"]))).p(t(lang, "del_confirm", n=n))
+                           .p(t(lang, "del_export_hint"))
+                           .row(B(t(lang, "btn_export_before"), f"pxd:{p['id']}", style="primary"))
                            .row(B(t(lang, "btn_delete_yes"), f"pdel2:{p['id']}", style="danger")).row(B(t(lang, "btn_back"), f"pv:{p['id']}")))
             else:
                 s0 = SESSIONS.get(uid)
@@ -785,6 +940,140 @@ async def restore_in_session(bot, uid: int, lang: str, s: dict, vid: int) -> Non
         await process_zip(bot, uid, lang, s)
 
 
+# ───────────── botón de menú de la Mini App (a petición) ─────────────
+async def run_menu(bot, uid: int, lang: str, msg: int | None, p: dict, token: str) -> None:
+    job = Job(uid, token, config.WORK_DIR, CLI)
+    job.lang = lang
+    res = "failed"
+    try:
+        async with JOBQ.slot():
+            await edit(bot, uid, msg, Screen().h("⏳", "Builder Hub").p(t(lang, "menu_working")))
+            await job.connect()
+            res = await job.set_menu(force=True)
+    except DeployError as e:
+        res = "token_bad" if e.code == "token_bad" else "failed"
+    finally:
+        job.cleanup()
+    if res == "token_bad":
+        db.project_access_lost(p["id"])
+    key = {"set": "menu_done", "kept": "menu_done", "token_bad": "access_lost_now"}.get(res, "menu_failed")
+    sc = Screen().h("📱", esc(p["name"] or p["app"])).p(t(lang, key, name=esc(p["name"] or p["app"])))
+    sc.row(B("📱 Mini App", url=f"https://{p['app']}.tgcloud.ai/"))
+    await edit(bot, uid, msg, sc.row(B(t(lang, "btn_versions"), f"pv:{p['id']}"), B(t(lang, "btn_menu"), "m")))
+
+
+async def token_action(app: Application, uid: int, lang: str, msg: int | None, p: dict, kind: str) -> str | None:
+    """Acción que necesita el token del proyecto (menú o exportar): acceso guardado, token recién usado (15 min) o pedirlo."""
+    tok = vault.unseal(p.get("token_enc")) if p.get("access") == "saved" else None
+    post = POST.get(uid)
+    if not tok and post and post["pid"] == p["id"] and post["exp"] > time.time():
+        tok = post["token"]
+    if tok:
+        await {"menu": run_menu, "export": run_export_live, "health": run_health}[kind](app.bot, uid, lang, msg, p, tok)
+        return None
+    if uid in SESSIONS:
+        return t(lang, "busy")
+    s = new_session(app, uid, lang, msg)
+    s["kind"], s["expect"] = kind, expect_of(p)
+    await edit(app.bot, uid, msg, Screen().h("🔑", esc(p["name"] or p["app"])).p(t(lang, "for_project", name=esc(p["name"] or p["app"]), app=esc(p["app"])))
+               .quote(t(lang, "ask_token_safe")).row(B(t(lang, "btn_cancel"), "cancel")))
+    return None
+
+
+async def menu_button(app: Application, uid: int, lang: str, msg: int | None, p: dict) -> str | None:
+    return await token_action(app, uid, lang, msg, p, "menu")
+
+
+async def run_health(bot, uid: int, lang: str, msg: int | None, p: dict, token: str) -> None:
+    job = Job(uid, token, config.WORK_DIR, CLI)
+    name = p["name"] or p["app"]
+    try:
+        async with JOBQ.slot():
+            await edit(bot, uid, msg, Screen().h("⏳", "Builder Hub").p(t(lang, "health_working")))
+            await job.connect()
+            info = await health.collect(job)
+        await edit(bot, uid, msg, health_screen(lang, name, p["id"], info))
+    except DeployError as e:
+        if e.code == "token_bad":
+            db.project_access_lost(p["id"])
+        await edit(bot, uid, msg, Screen().h("⚠️", esc(name)).p(t(lang, "access_lost_now" if e.code == "token_bad" else "cloud_error", name=esc(name)))
+                   .row(B(t(lang, "btn_back"), f"pv:{p['id']}")))
+    finally:
+        job.cleanup()
+
+
+# ───────────── exportar ─────────────
+async def send_versions_export(bot, uid: int, lang: str, p: dict) -> bool:
+    """Manda un ZIP con todas las versiones guardadas del proyecto (en varios si pasan de ~40 MB)."""
+    vs = db.versions_of(p["id"])
+    work = config.WORK_DIR / f"exp-{uid}-{uuid.uuid4().hex[:6]}"
+    status = await send(bot, uid, Screen().h("⏳", "Builder Hub").p(t(lang, "export_working")))
+    try:
+        parts, missing = await exporter.export_versions(bot, p, vs, work)
+        for i, f in enumerate(parts, 1):
+            cap = (f"{esc(hashtag(p['name'], p['app']))} · {t(lang, 'export_caption', n=len(vs) - len(missing))}"
+                   + (f" ({i}/{len(parts)})" if len(parts) > 1 else ""))
+            with open(f, "rb") as fh:
+                await bot.send_document(uid, document=fh, filename=f.name, caption=cap, parse_mode="HTML")
+        if missing:
+            await send(bot, uid, Screen().p(t(lang, "export_missing", list=esc(", ".join(missing)))))
+        await send(bot, uid, Screen().h("✅", esc(p["name"] or p["app"])).p(t(lang, "export_done"))
+                   .row(B(t(lang, "btn_back"), f"pv:{p['id']}")))
+        return True
+    except exporter.ExportError:
+        await send(bot, uid, Screen().h("⚠️", esc(p["name"] or p["app"])).p(t(lang, "export_empty")).row(B(t(lang, "btn_back"), f"pv:{p['id']}")))
+        return False
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if status:
+            await edit(bot, uid, status, Screen().h("📦", "Builder Hub").p(t(lang, "export_sent")), fallback_send=False)
+
+
+async def run_export_live(bot, uid: int, lang: str, msg: int | None, p: dict | None, token: str) -> None:
+    """Exporta lo que el bot tiene publicado ahora. `p` es el proyecto del hub, o None si es un bot que no está en él."""
+    job = Job(uid, token, config.WORK_DIR, CLI)
+    name = (p["name"] if p else "") or job.app
+    back = B(t(lang, "btn_back"), f"pv:{p['id']}") if p else B(t(lang, "btn_menu"), "m")
+    zp = None
+    try:
+        async with JOBQ.slot():
+            await edit(bot, uid, msg, Screen().h("⏳", "Builder Hub").p(t(lang, "export_working")))
+            await job.connect()
+            zp = await exporter.export_live(job, name, job.dir)
+        cap = f"{esc(hashtag(name, job.app))} · {t(lang, 'export_live_caption')}"
+        with open(zp, "rb") as fh:
+            await bot.send_document(uid, document=fh, filename=zp.name, caption=cap, parse_mode="HTML")
+        await edit(bot, uid, msg, Screen().h("✅", esc(name)).p(t(lang, "export_live_done")).row(back))
+    except DeployError as e:
+        if e.code == "token_bad" and p:
+            db.project_access_lost(p["id"])
+        await edit(bot, uid, msg, Screen().h("⚠️", esc(name)).p(t(lang, "token_bad" if e.code == "token_bad" else "cloud_error")).row(back))
+    except exporter.ExportError as e:
+        await edit(bot, uid, msg, Screen().h("⚠️", esc(name)).p(t(lang, {"too_big": "export_too_big", "empty": "export_empty_live"}.get(e.code, "cloud_error"))).row(back))
+    finally:
+        job.cleanup()
+
+
+async def start_clone(app: Application, uid: int, lang: str, msg: int | None, vid: int) -> str | None:
+    """Publicar una versión guardada en OTRO bot: se descarga (con SHA-256) y se pide el token del bot de destino."""
+    v, p = own_version(uid, vid)
+    if not v:
+        return t(lang, "not_yours")
+    if uid in SESSIONS:
+        return t(lang, "busy")
+    if over_limit(uid):
+        return t(lang, "limit", n=db.setting("daily_limit"))
+    s = new_session(app, uid, lang, msg)
+    s["msg"] = await edit(app.bot, uid, msg, Screen().h("⏳", t(lang, "checking_zip")))
+    if not await fetch_version(app.bot, uid, lang, s, vid):
+        end_session(uid)
+        return None
+    s["kind"], s["restore"], s["expect"] = "publish", None, None
+    await edit(app.bot, uid, s["msg"], Screen().h("📤", t(lang, "btn_clone")).p(t(lang, "clone_ask", label=esc(vlabel(v["label"])), name=esc(p["name"] or p["app"])))
+               .quote(t(lang, "ask_token_safe")).row(B(t(lang, "btn_cancel"), "cancel")))
+    return None
+
+
 # ───────────── conectar y elegir proyecto ─────────────
 def expect_of(p: dict) -> dict:
     return {"pid": p["id"], "app": p["app"], "name": p["name"] or p["app"]}
@@ -951,6 +1240,23 @@ async def process_zip(bot, uid: int, lang: str, s: dict) -> None:
     await edit(bot, uid, s["msg"], plan_screen(lang, s))
 
 
+async def keep_rest(bot, uid: int, lang: str, s: dict) -> None:
+    """«🧩 Mantener el resto»: el ZIP era parcial; se vuelve a planear conservando lo publicado que no trae."""
+    job: Job = s["job"]
+    s["busy"] = True
+    try:
+        async with JOBQ.slot(queue_notice(bot, uid, s)):
+            await edit(bot, uid, s.get("msg"), Screen().h("⏳", t(lang, "checking_zip")))
+            await job.make_partial()
+    except DeployError:
+        await edit(bot, uid, s["msg"], Screen().h("⚠️", t(lang, "connected_title")).p(t(lang, "cloud_error")).row(B(t(lang, "btn_cancel"), "cancel")))
+        return
+    finally:
+        s["busy"] = False
+    s["ctx"] = build_ctx(uid, s, job)
+    await edit(bot, uid, s["msg"], plan_screen(lang, s))
+
+
 async def publish(bot, uid: int, lang: str, s: dict, allow_destructive: bool) -> None:
     job: Job = s["job"]
     ctx, z = s["ctx"], s["zip"]
@@ -988,19 +1294,26 @@ async def publish(bot, uid: int, lang: str, s: dict, allow_destructive: bool) ->
         vid = s["restore"]["vid"]
         db.version_touch(vid, destructive)
     else:
-        same = db.version_by_sha(proj["id"], z["sha"])
+        meta: V.Meta = z["meta"]
+        sha, size, fname, fid, changelog = z["sha"], z["size"], z["name"], z["file_id"], meta.changelog
+        full = None
+        if job.plan.partial:
+            # Un ZIP parcial no se puede restaurar solo: se guarda el proyecto ya combinado (completo).
+            changelog = V.merge_changelog(meta.changelog, (cur["changelog"] if cur else "") or "")
+            full = exporter.zip_project(job.project, ctx["name"], changelog, job.dir / f"{exporter.safe_name(ctx['name'])}-v{exporter.safe_name(meta.version or 'x')}-full.zip")
+            sha, size, fname, fid = V.sha256_file(full), full.stat().st_size, full.name, ""
+        same = db.version_by_sha(proj["id"], sha)
         if same:
             vid = same["id"]
             db.version_touch(vid, destructive)
         else:
-            meta: V.Meta = z["meta"]
-            vid = db.version_add(proj["id"], label=meta.version, sha256=z["sha"], size=z["size"], filename=z["name"],
-                                 file_id=z["file_id"], store="chat", changelog=meta.changelog,
+            vid = db.version_add(proj["id"], label=meta.version, sha256=sha, size=size, filename=fname,
+                                 file_id=fid, store="chat", changelog=changelog,
                                  no_rollback_before=meta.no_rollback_before, destructive=destructive)
             v = db.version_get(vid)
             cap = (f"{esc(hashtag(proj['name'], job.app))} · <b>{esc(vlabel(v['label']))}</b> · <code>{esc(job.app)}</code>\n"
-                   f"👤 <code>{uid}</code> · SHA-256 <code>{z['sha'][:16]}…</code>")
-            stored = await backup.store(bot, vid, z["file_id"], cap)
+                   f"👤 <code>{uid}</code> · SHA-256 <code>{sha[:16]}…</code>" + (" · 🧩" if full else ""))
+            stored = await (backup.store_upload(bot, vid, full, cap, uid) if full else backup.store(bot, vid, fid, cap))
     db.project_set_current(proj["id"], vid)
     db.project_set_slug(proj["id"], z["meta"].name if s["kind"] != "restore" else (proj["name"] or ""))
     db.deploy_version(s["did"], vid)
@@ -1044,7 +1357,10 @@ async def publish(bot, uid: int, lang: str, s: dict, allow_destructive: bool) ->
         screen.details(t(lang, "novelties", n=len(ctx["novel"])), novelty_lines(ctx["novel"]))
     screen.quote(t(lang, "pub_access_saved") if s.get("remember") else t(lang, "rotate")).p(f"{esc(hashtag(proj['name'], job.app))} #{'restore' if s['kind'] == 'restore' else 'update'}")
     if out.static_url:
-        screen.row(B("📱 Mini App", url=out.static_url))
+        screen.p(t(lang, "menu_warn"))
+        screen.row(B("📱 Mini App", url=out.static_url), B(t(lang, "btn_menu_app"), f"mn:{proj['id']}", style="primary"))
+        POST[uid] = {"pid": proj["id"], "token": None if s.get("remember") else job.secret(), "exp": time.time() + POST_TTL}
+        asyncio.get_running_loop().call_later(POST_TTL, lambda u=uid, e=POST[uid]: POST.pop(u, None) if POST.get(u) is e else None)
     screen.row(B(t(lang, "btn_versions"), f"pv:{proj['id']}"), B(t(lang, "btn_menu"), "m"))
     end_session(uid)
     await edit(bot, uid, s.get("msg"), screen)
@@ -1140,6 +1456,24 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit(bot, uid, s["msg"], Screen().h("🔑", t(lang, "ask_token_title")).p(t(lang, "token_format_bad")).p(t(lang, "ask_token"))
                        .row(B(t(lang, "btn_cancel"), "cancel")))
             return
+        if s["kind"] in ("menu", "export", "exportnew", "health"):
+            exp, msg = s.get("expect"), s["msg"]
+            if exp and text.split(":")[0] != exp["app"]:
+                await edit(bot, uid, msg, Screen().h("🔑", esc(exp["name"])).p(t(lang, "rst_wrong_app", got=esc(text.split(":")[0]), want=esc(exp["app"])))
+                           .row(B(t(lang, "btn_cancel"), "cancel")))
+                return
+            kind = s["kind"]
+            p = db.project_get(exp["pid"]) if exp else db.project_by_app(uid, text.split(":")[0])
+            end_session(uid)
+            if kind == "menu":
+                if p:
+                    await run_menu(bot, uid, lang, msg, p, text)
+            elif kind == "health":
+                if p:
+                    await run_health(bot, uid, lang, msg, p, text)
+            else:
+                await run_export_live(bot, uid, lang, msg, p, text)
+            return
         await connect_with(bot, uid, lang, s, Job(uid, text, config.WORK_DIR, CLI))
         return
 
@@ -1157,7 +1491,8 @@ def main() -> None:
         shutil.rmtree(old, ignore_errors=True) if old.is_dir() else old.unlink(missing_ok=True)
     async def post_init(application: Application) -> None:
         try:
-            await brand.apply(application.bot, with_photo=False)     # textos y comandos (la foto, desde el panel)
+            # Textos y comandos siempre; la foto solo si cambió (o nunca se puso). También se puede repetir desde el panel.
+            await brand.apply(application.bot, with_photo=db.setting("brand_photo") != brand.photo_hash())
         except Exception as e:  # noqa: BLE001
             log.info("perfil del bot: %s", e)
 

@@ -29,10 +29,13 @@ To **update** a bot later, just send its new ZIP to Builder Hub at any time: it 
 - **Anti-rollback.** A version can declare `no_rollback_before` in `builderhub.json`; Builder Hub then refuses to go back further and says so. It also blocks a rollback that would need a manual database change, and warns when a version in between deleted data. Uploading an older ZIP counts as a rollback too.
 - **Recovery after a failed update:** if publishing fails, one tap goes back to the version you had, with the same token (no need to send it again).
 - **Copies in Telegram, not on the server.** With a private channel set in the panel, every published ZIP is stored there (by `file_id`, no re-upload). Without it, the version points to the user's own ZIP in the chat. **Builder Hub never deletes ZIP messages** — only the message that carries a token.
-- **Mini App menu button turned on automatically** after publishing (no BotFather step), unless the bot already has one.
+- **Mini App menu button turned on automatically** after publishing (no BotFather step), unless the bot already has one. The result message also has a **📱 Turn on the Mini App button** button with a warning, for when the button doesn't show up: it sets the button on demand (using the saved access, or the token just used — kept in memory for 15 minutes — or asking for it).
 - **Queue:** a few publications run at the same time (panel setting, 1–4); everyone else waits in order and sees their position.
 - **Contact:** users write to the owner (idea, bug, question…) and get the answer in the chat. The owner has an inbox with filters, quick replies, notes, stars, "solve and notify", retracting the last reply (48 h) and blocking.
 - **Copyable AI prompt** in one message, in the user's language (📦 Format → 📋).
+- **Export & move.** 📦 export every saved version of a project in one ZIP (before deleting it, or any time); 📤 export what a bot has published **right now** (code + Mini App) by token — even if it was never published with Builder Hub; 📤 publish a saved version to **another bot**. Exports are plain Builder Hub ZIPs: send them back with any bot's token to run them there (code is copied, not database data).
+- **🩺 Status** of a published bot (read-only): modules, handlers, webhook sync and pending updates, Mini App and its menu button, tables and pending database changes — with a "to check" list.
+- **Fix only what failed.** Errors come with the file, the line and the code around it; the AI returns a **partial ZIP** (`"partial": true`) with just the changed files and Builder Hub merges it with what is published (the stored version is the complete merged project). If a normal ZIP would delete modules, one tap (**🧩 Keep the rest**) treats it as partial.
 - **Per-project history** of every publication, update, restore and failure.
 - **Bot profile out of the box:** name, descriptions and commands (es/en) are set at start-up; the profile photo from the panel. Brand assets in [`brand/`](brand/).
 
@@ -100,8 +103,9 @@ docker run --rm -e TGCLOUD_TOKEN=app…:… -v "$PWD/my.zip:/in/p.zip:ro" -v "$P
 | `examples/hello-bot/` | A complete, valid example project |
 | `docs/FORMAT.md` | The project format Builder Hub accepts |
 | `prompts/build-for-builder-hub.md` | The prompt to give any AI chat |
+| `prompts/upgrade-short.*.md` | The prompt (button «⬆️ Prompt to upgrade my project») to give an AI with your project's ZIP, to find which new Serverless features it can use |
 
-Builder Hub pins `@tgcloud/cli@0.2.0`. New CLI versions are tested before the pin is changed.
+Builder Hub pins `@tgcloud/cli@0.3.0`. New CLI versions are tested before the pin is changed.
 
 ---
 

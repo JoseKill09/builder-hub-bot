@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 from telegram import BotCommand
 
-from . import config
+from . import config, db
 
 log = logging.getLogger(__name__)
 BRAND_DIR = Path(__file__).resolve().parent.parent / "brand"
@@ -43,6 +43,11 @@ COMMANDS = {
 }
 
 
+def photo_hash() -> str:
+    import hashlib
+    return hashlib.sha256((BRAND_DIR / "profile.jpg").read_bytes()).hexdigest()[:16]
+
+
 async def apply(bot, with_photo: bool = False) -> tuple[list[str], str]:
     """Pone el perfil. Devuelve (lo que se cambió, error)."""
     done, err = [], ""
@@ -68,10 +73,13 @@ async def apply(bot, with_photo: bool = False) -> tuple[list[str], str]:
             done.append("name")
         if with_photo:
             await set_photo()
+            db.set_setting("brand_photo", photo_hash())
             done.append("photo")
     except Exception as e:  # noqa: BLE001
         err = str(e)[:300]
-        log.info("perfil: %s", err)
+        log.warning("perfil: %s", err)
+    if done or err:
+        log.info("perfil aplicado: %s%s", ", ".join(done) or "—", f" · error: {err}" if err else "")
     return done, err
 
 

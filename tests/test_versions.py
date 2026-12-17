@@ -109,3 +109,18 @@ def test_uploaded_older_zip_is_a_downgrade():
     r = V.rollback_check(versions, 2, "1.5")
     assert r.downgrade and not r.ok
     assert V.rollback_check(versions, 2, "2.1").downgrade is False
+
+
+def test_menu_script_supports_force():
+    from bot.deploy.job import MENU_JS
+    assert "input.force" in MENU_JS and "setChatMenuButton" in MENU_JS
+
+
+def test_merge_changelog_and_partial_flag(tmp_path):
+    old = "## 1.2\n- a\n\n## 1.1\n- b\n"
+    merged = V.merge_changelog("## 1.3\n- c\n", old)
+    assert [v for v, _ in V.blocks(merged)] == ["1.3", "1.2", "1.1"]
+    assert [v for v, _ in V.blocks(V.merge_changelog(CL, CL))] == ["1.3", "1.2", "1.1"]      # sin duplicar
+    p = make_zip(tmp_path, {"b/builderhub.json": '{"partial": true, "version": "1.3.1"}', "b/tgcloud/handlers/message.js": ""})
+    m = V.peek(p, "x.zip")
+    assert m.partial is True and m.version == "1.3.1"

@@ -52,6 +52,7 @@ class Meta:
     version: str = ""                 # etiqueta: builderhub.json → 1.er «## X.Y» del CHANGELOG → ''
     changelog: str = ""
     no_rollback_before: str = ""
+    partial: bool = False
     root: str = ""
     problems: list[str] = field(default_factory=list)
 
@@ -88,6 +89,7 @@ def peek(zip_path: str | Path, filename: str = "") -> Meta:
                         meta.name = str(data.get("name") or "")[:60].strip()
                         meta.version = str(data.get("version") or "")[:20].strip()
                         meta.no_rollback_before = str(data.get("no_rollback_before") or "")[:20].strip()
+                        meta.partial = data.get("partial") is True
                 except ValueError:
                     meta.problems.append("manifest_json")
             meta.changelog = read(CHANGELOG)[:20000]
@@ -112,6 +114,14 @@ def blocks(text: str) -> list[tuple[str, str]]:
             m = _VER.match(part)
             out.append((m.group(1) if m else "", part.strip()))
     return out
+
+
+def merge_changelog(new_text: str, old_text: str) -> str:
+    """Un ZIP parcial puede traer solo el bloque nuevo: se le añaden los anteriores de la versión publicada."""
+    nb = blocks(new_text)
+    have = {v for v, _ in nb if v}
+    merged = [b for _, b in nb] + [b for v, b in blocks(old_text) if v and v not in have]
+    return "# Changelog\n\n" + "\n\n".join(merged) + "\n" if merged else (new_text or old_text or "")
 
 
 def own_block(text: str, label: str | None) -> list[tuple[str, str]]:
